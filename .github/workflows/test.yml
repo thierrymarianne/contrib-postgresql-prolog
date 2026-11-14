@@ -88,3 +88,18 @@ jobs:
           REPO=$(pwd)
           cd /tmp
           scryer-prolog "$REPO/tests/scram_handshake_cwd_independence_test.pl" -g 'run_test'
+
+      # Regression: query/4 must be deterministic. Its data-row clause
+      # was the only clause of try_execute_response/3 left without a
+      # cut, so a caller that backtracked into a query that had
+      # already answered fell through to the catch-all clause and got
+      # wire_silent_failure(unexpected_execute_response(_)) raised
+      # over a response that had been parsed perfectly.
+      - name: query/4 determinism on redo
+        env:
+          DATABASE_HOST: 127.0.0.1
+          DATABASE_PORT: 5433
+          DATABASE_USERNAME: postgres
+          DATABASE_PASSWORD: postgres
+          DATABASE_DB_NAME: postgres
+        run: scryer-prolog tests/query_redo_determinism_test.pl -g 'run_test'

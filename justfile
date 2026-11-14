@@ -26,6 +26,16 @@ test-scram-cwd-independence: psql-up
 	DATABASE_DB_NAME=postgres \
 	scryer-prolog "$REPO/tests/scram_handshake_cwd_independence_test.pl" -g 'run_test'
 
+# Regression: query/4 must answer once and then fail, never raise a
+# wire error, when a caller backtracks into it.
+test-query-redo-determinism: psql-up
+	DATABASE_HOST=127.0.0.1 \
+	DATABASE_PORT=5433 \
+	DATABASE_USERNAME=postgres \
+	DATABASE_PASSWORD=postgres \
+	DATABASE_DB_NAME=postgres \
+	scryer-prolog ./tests/query_redo_determinism_test.pl -g 'run_test'
+
 psql-up:
 	docker-compose up -d postgres postgres-scram
 

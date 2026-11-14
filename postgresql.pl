@@ -198,8 +198,15 @@ try_bind_response(Stream, BytesResponse, Result) :-
 try_bind_response(_Stream, BytesResponse, _Result) :-
     throw(wire_silent_failure(unexpected_bind_response(BytesResponse))).
 
+% Committed like every other clause of this predicate. Once
+% ext_get_data_rows/3 succeeds it has read the response through
+% ReadyForQuery, so there is no second solution to look for. Left
+% re-executable, a redo from the caller walks on to the catch-all
+% below and reports a wire desync over a response that was parsed
+% perfectly. See tests/query_redo_determinism_test.pl.
 try_execute_response(Stream, BytesResponse, Result) :-
     ext_get_data_rows(Stream, ColumnsData, BytesResponse),
+    !,
     Result = data(ColumnsData).
 
 try_execute_response(Stream, BytesResponse, Result) :-
