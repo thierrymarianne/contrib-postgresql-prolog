@@ -1,4 +1,4 @@
-:- module(postgresql, [connect/6, query/3, query/4, sql/3, row_step/2]).
+:- module(postgresql, [connect/6, query/3, query/4, sql/3, row_step/2, message_sync_step/2]).
 
 :- use_module(library(lists)).
 :- use_module(library(charsio)).
@@ -79,10 +79,57 @@ flush_bytes_([B|_], Stream) :-
     B =\= 90,
     flush_bytes(Stream).
 
+%% async_message_type(?Type)
+%
+% ParameterStatus, NoticeResponse and NotificationResponse may arrive at
+% ANY point in a session, not only where a response is expected -- see
+% "Asynchronous Operations" in the protocol documentation. A client must
+% accept and ignore them wherever they appear.
+%
+% Not doing so is what desynced a connection for good: an unrecognised
+% message left the REST of that response in the socket, so the next query
+% read a stale one. `SET application_name = ...` is enough to trigger it,
+% application_name being a reportable GUC, while `SET synchronous_commit`
+% is not reportable and never broke anything -- which is why the fault
+% looked intermittent.
+async_message_type(83).         % 'S' ParameterStatus
+async_message_type(78).         % 'N' NoticeResponse
+async_message_type(65).         % 'A' NotificationResponse
+
+%% message_sync_step(+Bytes, -Step)
+%
+% async for a message the server may interject, sync for one belonging to
+% the response being read. Total and deterministic over the type byte: the
+% guards on the second clause make the two mutually exclusive, so no
+% if-then-else and no negation.
+message_sync_step([T|_], async) :-
+    async_message_type(T).
+message_sync_step([T|_], sync) :-
+    T =\= 83,
+    T =\= 78,
+    T =\= 65.
+
+%% get_sync_bytes(+Stream, -Bytes)
+%
+% The next message that is part of the response, skipping any asynchronous
+% message before it.
+get_sync_bytes(Stream, Bytes) :-
+    get_bytes(Stream, Bytes0),
+    get_sync_bytes_(Bytes0, Stream, Bytes).
+
+get_sync_bytes_(Bytes0, Stream, Bytes) :-
+    message_sync_step(Bytes0, Step),
+    sync_step_bytes(Step, Bytes0, Stream, Bytes).
+
+sync_step_bytes(async, _Bytes0, Stream, Bytes) :-
+    get_sync_bytes(Stream, Bytes).
+sync_step_bytes(sync, Bytes, _Stream, Bytes).
+
+
 query(postgresql(Stream), Query, Result) :-
     query_message(Query, BytesQuery),
     put_bytes(Stream, BytesQuery),
-    get_bytes(Stream, BytesResponse),
+    get_sync_bytes(Stream, BytesResponse),
     try_query_response(Stream, BytesResponse, Result).
 
 % after a query message, the following messages can be received
@@ -95,13 +142,13 @@ query(postgresql(Stream), Query, Result) :-
 try_query_response(Stream, BytesResponse, Result) :-
     command_complete_message(BytesResponse),!,
     Result = ok,
-    get_bytes(Stream, BytesEnd),
+    get_sync_bytes(Stream, BytesEnd),
     ready_for_query_message(BytesEnd).
 
 try_query_response(Stream, BytesResponse, Result) :-
     row_description_message(ColumnsDescription, BytesResponse),!,
     % then zero or more data rows
-    get_bytes(Stream, BytesData),
+    get_sync_bytes(Stream, BytesData),
     get_data_rows(Stream, ColumnsData, BytesData),
     Result = data(ColumnsDescription, ColumnsData).
     % until we get a command complete message
@@ -109,18 +156,18 @@ try_query_response(Stream, BytesResponse, Result) :-
 try_query_response(Stream, BytesResponse, Result) :-
     empty_query_message(BytesResponse),!,
     Result = [],
-    get_bytes(Stream, BytesEnd),
+    get_sync_bytes(Stream, BytesEnd),
     ready_for_query_message(BytesEnd).
 
 try_query_response(Stream, BytesResponse, Result) :-
     error_message(Error, BytesResponse),!,
     Result = error(Error),
-    get_bytes(Stream, BytesEnd),
+    get_sync_bytes(Stream, BytesEnd),
     ready_for_query_message(BytesEnd).
 
 try_query_response(Stream, BytesResponse, Result) :-
     notice_message(BytesResponse),!,
-    get_bytes(Stream, BytesResponse0),
+    get_sync_bytes(Stream, BytesResponse0),
     try_query_response(Stream, BytesResponse0, Result).
 
 % Previously absent: anything unforeseen here made query/3 FAIL rather
@@ -137,7 +184,7 @@ get_data_rows(Stream, Columns, BytesData) :-
     get_data_rows_(Step, Stream, Columns, BytesData).
 
 get_data_rows_(skip, Stream, Columns, _BytesData) :-
-    get_bytes(Stream, BytesData0),
+    get_sync_bytes(Stream, BytesData0),
     get_data_rows(Stream, Columns, BytesData0).
 
 get_data_rows_(row, Stream, Columns, BytesData) :-
@@ -146,12 +193,12 @@ get_data_rows_(row, Stream, Columns, BytesData) :-
 
 get_data_rows_(done, Stream, [], BytesData) :-
     command_complete_message(BytesData),
-    get_bytes(Stream, BytesData0),
+    get_sync_bytes(Stream, BytesData0),
     ready_for_query_message(BytesData0).
 
 get_data_rows_(error, Stream, _Columns, BytesData) :-
     error_message(Error, BytesData),
-    get_bytes(Stream, BytesEnd),
+    get_sync_bytes(Stream, BytesEnd),
     ready_for_query_message(BytesEnd),
     throw(wire_row_error(Error)).
 
@@ -162,7 +209,7 @@ get_data_rows_(unexpected(B), Stream, _Columns, BytesData) :-
 % ordinary clauses here: no if-then-else, and no failure that could
 % backtrack into a sibling of the caller once bytes have left the socket.
 row_outcome(columns(Column), Stream, [Column|Columns], _BytesData) :-
-    get_bytes(Stream, BytesData0),
+    get_sync_bytes(Stream, BytesData0),
     get_data_rows(Stream, Columns, BytesData0).
 row_outcome(malformed, Stream, _Columns, BytesData) :-
     wire_fail(Stream, malformed_data_row(BytesData)).
@@ -174,7 +221,7 @@ query(postgresql(Stream), Query, Params, Result) :-
     put_bytes(Stream, QueryBytes),
     flush_message(FlushBytes),
     put_bytes(Stream, FlushBytes),
-    get_bytes(Stream, ResponseBytes),
+    get_sync_bytes(Stream, ResponseBytes),
     try_parse_response(Stream, ResponseBytes, Params, Result).
 
 try_parse_response(Stream, BytesData, Params, Result) :-
@@ -183,7 +230,7 @@ try_parse_response(Stream, BytesData, Params, Result) :-
     put_bytes(Stream, BindBytes),
     flush_message(FlushBytes),
     put_bytes(Stream, FlushBytes),
-    get_bytes(Stream, ResponseBytes),
+    get_sync_bytes(Stream, ResponseBytes),
     try_bind_response(Stream, ResponseBytes, Result).
 
 try_parse_response(Stream, BytesResponse, _, Result) :-
@@ -191,13 +238,13 @@ try_parse_response(Stream, BytesResponse, _, Result) :-
     Result = error(Error),
     sync_message(SyncBytes),
     put_bytes(Stream, SyncBytes),
-    get_bytes(Stream, BytesEnd),
+    get_sync_bytes(Stream, BytesEnd),
     ready_for_query_message(BytesEnd).
 
 % Skip transient NoticeResponse so it doesn't desync at the Parse step.
 try_parse_response(Stream, BytesResponse, Params, Result) :-
     notice_message(BytesResponse),!,
-    get_bytes(Stream, BytesResponse0),
+    get_sync_bytes(Stream, BytesResponse0),
     try_parse_response(Stream, BytesResponse0, Params, Result).
 
 % Surface anything else so the upstream caller doesn't silently fail.
@@ -210,7 +257,7 @@ try_bind_response(Stream, BytesData, Result) :-
     put_bytes(Stream, ExecuteBytes),
     flush_message(FlushBytes),
     put_bytes(Stream, FlushBytes),
-    get_bytes(Stream, ResponseBytes),
+    get_sync_bytes(Stream, ResponseBytes),
     try_execute_response(Stream, ResponseBytes, Result).
 
 % Was previously declared at arity 4 -- unreachable from the arity-3
@@ -224,14 +271,14 @@ try_bind_response(Stream, BytesResponse, Result) :-
     Result = error(Error),
     sync_message(SyncBytes),
     put_bytes(Stream, SyncBytes),
-    get_bytes(Stream, BytesEnd),
+    get_sync_bytes(Stream, BytesEnd),
     ready_for_query_message(BytesEnd).
 
 % Skip transient NoticeResponse messages between Bind and BindComplete
 % so an informational notice doesn't desync the protocol.
 try_bind_response(Stream, BytesResponse, Result) :-
     notice_message(BytesResponse),!,
-    get_bytes(Stream, BytesResponse0),
+    get_sync_bytes(Stream, BytesResponse0),
     try_bind_response(Stream, BytesResponse0, Result).
 
 % Anything else at this step is an unexpected message shape -- surface
@@ -247,7 +294,7 @@ try_execute_response(Stream, BytesResponse, Result) :-
 try_execute_response(Stream, BytesResponse, Result) :-
     empty_query_message(BytesResponse),!,
     Result = [],
-    get_bytes(Stream, BytesEnd),
+    get_sync_bytes(Stream, BytesEnd),
     ready_for_query_message(BytesEnd).
 
 try_execute_response(Stream, BytesResponse, Result) :-
@@ -255,13 +302,13 @@ try_execute_response(Stream, BytesResponse, Result) :-
     Result = error(Error),
     sync_message(SyncBytes),
     put_bytes(Stream, SyncBytes),
-    get_bytes(Stream, BytesEnd),
+    get_sync_bytes(Stream, BytesEnd),
     ready_for_query_message(BytesEnd).
 
 % Skip transient NoticeResponse so it doesn't desync at the Execute step.
 try_execute_response(Stream, BytesResponse, Result) :-
     notice_message(BytesResponse),!,
-    get_bytes(Stream, BytesResponse0),
+    get_sync_bytes(Stream, BytesResponse0),
     try_execute_response(Stream, BytesResponse0, Result).
 
 % Catch-all so anything else surfaces as a labelled throw rather than
@@ -297,7 +344,7 @@ ext_get_data_rows(Stream, Columns, BytesData) :-
 % the loop used to know only DataRow and CommandComplete, so a notice
 % desynced the wire.
 ext_get_data_rows_(skip, Stream, Columns, _BytesData) :-
-    get_bytes(Stream, BytesData0),
+    get_sync_bytes(Stream, BytesData0),
     ext_get_data_rows(Stream, Columns, BytesData0).
 
 ext_get_data_rows_(row, Stream, Columns, BytesData) :-
@@ -308,7 +355,7 @@ ext_get_data_rows_(done, Stream, [], BytesData) :-
     command_complete_message(BytesData),
     sync_message(SyncBytes),
     put_bytes(Stream, SyncBytes),
-    get_bytes(Stream, BytesData0),
+    get_sync_bytes(Stream, BytesData0),
     ready_for_query_message(BytesData0).
 
 % A server-side error mid-rows is drained to ReadyForQuery so the
@@ -317,7 +364,7 @@ ext_get_data_rows_(error, Stream, _Columns, BytesData) :-
     error_message(Error, BytesData),
     sync_message(SyncBytes),
     put_bytes(Stream, SyncBytes),
-    get_bytes(Stream, BytesEnd),
+    get_sync_bytes(Stream, BytesEnd),
     ready_for_query_message(BytesEnd),
     throw(wire_row_error(Error)).
 
@@ -329,7 +376,7 @@ ext_get_data_rows_(unexpected(B), Stream, _Columns, BytesData) :-
 % ordinary clauses here: no if-then-else, and no failure that could
 % backtrack into a sibling of the caller once bytes have left the socket.
 ext_row_outcome(columns(Column), Stream, [Column|Columns], _BytesData) :-
-    get_bytes(Stream, BytesData0),
+    get_sync_bytes(Stream, BytesData0),
     ext_get_data_rows(Stream, Columns, BytesData0).
 ext_row_outcome(malformed, Stream, _Columns, BytesData) :-
     wire_fail(Stream, malformed_data_row(BytesData)).
