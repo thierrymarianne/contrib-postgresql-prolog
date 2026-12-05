@@ -126,11 +126,18 @@ sync_step_bytes(async, _Bytes0, Stream, Bytes) :-
 sync_step_bytes(sync, Bytes, _Stream, Bytes).
 
 
+% Result is unified only once the exchange is over. Threading the
+% caller's own term through the response dispatchers let a bound pattern
+% drive the parse: when it did not match the rows, the dispatcher clause
+% FAILED, control fell to the catch-all, and a complete, fully drained
+% response was reported as a wire fault -- taking a healthy connection
+% down with it. See tests/result_pattern_witness.pl.
 query(postgresql(Stream), Query, Result) :-
     query_message(Query, BytesQuery),
     put_bytes(Stream, BytesQuery),
     get_sync_bytes(Stream, BytesResponse),
-    try_query_response(Stream, BytesResponse, Result).
+    try_query_response(Stream, BytesResponse, Response),
+    Result = Response.
 
 % after a query message, the following messages can be received
 % - CommandComplete
@@ -139,42 +146,85 @@ query(postgresql(Stream), Query, Result) :-
 % - ErrorResponse
 % - NoticeResponse
 % and then a ReadyForQuery message
-try_query_response(Stream, BytesResponse, Result) :-
-    command_complete_message(BytesResponse),!,
-    Result = ok,
-    get_sync_bytes(Stream, BytesEnd),
-    ready_for_query_message(BytesEnd).
+%% response_step(+Bytes, -Step)
+%
+% What a response message is, from its type byte alone. Total and
+% deterministic: the guards on the last clause make the clauses mutually
+% exclusive, so a dispatcher built on this leaves NO choicepoint.
+%
+% That absence is the fix for the fault behind the weaving-the-web import.
+% The dispatchers used to try one clause after another, and the first
+% clause of try_execute_response/3 carried no cut, so even a completely
+% successful exchange left a choicepoint behind it. When a caller's LATER
+% goal failed -- an ordinary thing in Prolog -- backtracking re-entered
+% the dispatcher, re-interpreted a response whose bytes had already been
+% consumed, fell through to the catch-all and threw
+%
+%     wire_silent_failure(unexpected_execute_response([68,...]))
+%
+% naming a DataRow that was perfectly valid, and closing a connection that
+% was perfectly healthy. Every later query on it then raised
+% existence_error(stream, _) from put_byte/2. Tracing the exchange shows
+% 49 50 68 67 90 -- ParseComplete, BindComplete, DataRow, CommandComplete,
+% ReadyForQuery: nothing was ever wrong with the wire.
+%
+% See tests/result_pattern_witness.pl.
+response_step([49|_], parse_complete).          % '1' ParseComplete
+response_step([50|_], bind_complete).           % '2' BindComplete
+response_step([67|_], command_complete).        % 'C' CommandComplete
+response_step([68|_], data_row).                % 'D' DataRow
+response_step([69|_], error).                   % 'E' ErrorResponse
+response_step([73|_], empty_query).             % 'I' EmptyQueryResponse
+response_step([84|_], row_description).         % 'T' RowDescription
+response_step([90|_], ready_for_query).         % 'Z' ReadyForQuery
+response_step([B|_], unexpected(B)) :-
+    B =\= 49,
+    B =\= 50,
+    B =\= 67,
+    B =\= 68,
+    B =\= 69,
+    B =\= 73,
+    B =\= 84,
+    B =\= 90.
+
+% NoticeResponse never reaches these dispatchers: get_sync_bytes/2 filters
+% it, with ParameterStatus and NotificationResponse, as asynchronous.
 
 try_query_response(Stream, BytesResponse, Result) :-
-    row_description_message(ColumnsDescription, BytesResponse),!,
-    % then zero or more data rows
+    response_step(BytesResponse, Step),
+    query_response(Step, Stream, BytesResponse, Result).
+
+query_response(command_complete, Stream, _Bytes, Result) :-
+    get_sync_bytes(Stream, BytesEnd),
+    ready_for_query_message(BytesEnd),
+    Result = ok.
+
+query_response(row_description, Stream, Bytes, Result) :-
+    row_description_message(ColumnsDescription, Bytes),
     get_sync_bytes(Stream, BytesData),
     get_data_rows(Stream, ColumnsData, BytesData),
     Result = data(ColumnsDescription, ColumnsData).
-    % until we get a command complete message
 
-try_query_response(Stream, BytesResponse, Result) :-
-    empty_query_message(BytesResponse),!,
-    Result = [],
+query_response(empty_query, Stream, _Bytes, Result) :-
     get_sync_bytes(Stream, BytesEnd),
-    ready_for_query_message(BytesEnd).
+    ready_for_query_message(BytesEnd),
+    Result = [].
 
-try_query_response(Stream, BytesResponse, Result) :-
-    error_message(Error, BytesResponse),!,
-    Result = error(Error),
+query_response(error, Stream, Bytes, Result) :-
+    error_message(Error, Bytes),
     get_sync_bytes(Stream, BytesEnd),
-    ready_for_query_message(BytesEnd).
+    ready_for_query_message(BytesEnd),
+    Result = error(Error).
 
-try_query_response(Stream, BytesResponse, Result) :-
-    notice_message(BytesResponse),!,
-    get_sync_bytes(Stream, BytesResponse0),
-    try_query_response(Stream, BytesResponse0, Result).
+query_response(Step, Stream, Bytes, _Result) :-
+    unexpected_query_step(Step),
+    wire_fail(Stream, unexpected_query_response(Bytes)).
 
-% Previously absent: anything unforeseen here made query/3 FAIL rather
-% than report, so a malformed RowDescription looked like an empty result
-% to every caller. Fail closed and name the message instead.
-try_query_response(Stream, BytesResponse, _Result) :-
-    wire_fail(Stream, unexpected_query_response(BytesResponse)).
+unexpected_query_step(parse_complete).
+unexpected_query_step(bind_complete).
+unexpected_query_step(data_row).
+unexpected_query_step(ready_for_query).
+unexpected_query_step(unexpected(_)).
 
 % The simple-query row loop, dispatched through the same total row_step/2
 % as the extended one: a NoticeResponse between rows used to match neither
@@ -215,6 +265,9 @@ row_outcome(malformed, Stream, _Columns, BytesData) :-
     wire_fail(Stream, malformed_data_row(BytesData)).
 
 % Extended Query. Safer
+% As for query/3: the rows are read into a fresh variable, so a caller's
+% pattern cannot constrain the parse. A mismatch is then an ordinary
+% failure of query/4 and the connection stays usable.
 query(postgresql(Stream), Query, Params, Result) :-
     length(Params, NumberParams),
     parse_message(Query, NumberParams, QueryBytes),
@@ -222,10 +275,14 @@ query(postgresql(Stream), Query, Params, Result) :-
     flush_message(FlushBytes),
     put_bytes(Stream, FlushBytes),
     get_sync_bytes(Stream, ResponseBytes),
-    try_parse_response(Stream, ResponseBytes, Params, Result).
+    try_parse_response(Stream, ResponseBytes, Params, Response),
+    Result = Response.
 
 try_parse_response(Stream, BytesData, Params, Result) :-
-    parse_complete_message(BytesData),!,
+    response_step(BytesData, Step),
+    parse_response(Step, Stream, BytesData, Params, Result).
+
+parse_response(parse_complete, Stream, _Bytes, Params, Result) :-
     bind_message(Params, BindBytes),
     put_bytes(Stream, BindBytes),
     flush_message(FlushBytes),
@@ -233,26 +290,31 @@ try_parse_response(Stream, BytesData, Params, Result) :-
     get_sync_bytes(Stream, ResponseBytes),
     try_bind_response(Stream, ResponseBytes, Result).
 
-try_parse_response(Stream, BytesResponse, _, Result) :-
-    error_message(Error, BytesResponse),!,
-    Result = error(Error),
+parse_response(error, Stream, Bytes, _Params, Result) :-
+    error_message(Error, Bytes),
     sync_message(SyncBytes),
     put_bytes(Stream, SyncBytes),
     get_sync_bytes(Stream, BytesEnd),
-    ready_for_query_message(BytesEnd).
+    ready_for_query_message(BytesEnd),
+    Result = error(Error).
 
-% Skip transient NoticeResponse so it doesn't desync at the Parse step.
-try_parse_response(Stream, BytesResponse, Params, Result) :-
-    notice_message(BytesResponse),!,
-    get_sync_bytes(Stream, BytesResponse0),
-    try_parse_response(Stream, BytesResponse0, Params, Result).
+parse_response(Step, Stream, Bytes, _Params, _Result) :-
+    unexpected_parse_step(Step),
+    wire_fail(Stream, unexpected_parse_response(Bytes)).
 
-% Surface anything else so the upstream caller doesn't silently fail.
-try_parse_response(Stream, BytesResponse, _, _) :-
-    wire_fail(Stream, unexpected_parse_response(BytesResponse)).
+unexpected_parse_step(bind_complete).
+unexpected_parse_step(command_complete).
+unexpected_parse_step(data_row).
+unexpected_parse_step(empty_query).
+unexpected_parse_step(row_description).
+unexpected_parse_step(ready_for_query).
+unexpected_parse_step(unexpected(_)).
 
 try_bind_response(Stream, BytesData, Result) :-
-    bind_complete_message(BytesData),!,
+    response_step(BytesData, Step),
+    bind_response(Step, Stream, BytesData, Result).
+
+bind_response(bind_complete, Stream, _Bytes, Result) :-
     execute_message(ExecuteBytes),
     put_bytes(Stream, ExecuteBytes),
     flush_message(FlushBytes),
@@ -260,62 +322,66 @@ try_bind_response(Stream, BytesData, Result) :-
     get_sync_bytes(Stream, ResponseBytes),
     try_execute_response(Stream, ResponseBytes, Result).
 
-% Was previously declared at arity 4 -- unreachable from the arity-3
-% call site at try_parse_response/4, which made every server-side
-% error at the BIND step a silent failure of try_bind_response/3.
-% Surfacing the error here is what lets the count(*) dedup probe stop
-% being routed through pg_query_silently_failed/2 + record_skipped_post/3
-% and instead carry the labelled pg_error/1 the caller already handles.
-try_bind_response(Stream, BytesResponse, Result) :-
-    error_message(Error, BytesResponse),!,
-    Result = error(Error),
+% A server-side error at the BIND step must be reported, not dropped: it
+% is what lets the count(*) dedup probe carry a labelled pg_error/1 the
+% caller already handles, instead of being routed through
+% pg_query_silently_failed/2 + record_skipped_post/3.
+bind_response(error, Stream, Bytes, Result) :-
+    error_message(Error, Bytes),
     sync_message(SyncBytes),
     put_bytes(Stream, SyncBytes),
     get_sync_bytes(Stream, BytesEnd),
-    ready_for_query_message(BytesEnd).
+    ready_for_query_message(BytesEnd),
+    Result = error(Error).
 
-% Skip transient NoticeResponse messages between Bind and BindComplete
-% so an informational notice doesn't desync the protocol.
-try_bind_response(Stream, BytesResponse, Result) :-
-    notice_message(BytesResponse),!,
-    get_sync_bytes(Stream, BytesResponse0),
-    try_bind_response(Stream, BytesResponse0, Result).
+bind_response(Step, Stream, Bytes, _Result) :-
+    unexpected_bind_step(Step),
+    wire_fail(Stream, unexpected_bind_response(Bytes)).
 
-% Anything else at this step is an unexpected message shape -- surface
-% it rather than fail silently so the upstream caller (pg_query_or_throw)
-% records it via record_pg_query_failure/3 with reason(thrown(...)).
-try_bind_response(Stream, BytesResponse, _Result) :-
-    wire_fail(Stream, unexpected_bind_response(BytesResponse)).
+unexpected_bind_step(parse_complete).
+unexpected_bind_step(command_complete).
+unexpected_bind_step(data_row).
+unexpected_bind_step(empty_query).
+unexpected_bind_step(row_description).
+unexpected_bind_step(ready_for_query).
+unexpected_bind_step(unexpected(_)).
 
 try_execute_response(Stream, BytesResponse, Result) :-
-    ext_get_data_rows(Stream, ColumnsData, BytesResponse),
+    response_step(BytesResponse, Step),
+    execute_response(Step, Stream, BytesResponse, Result).
+
+% Rows, or a bare CommandComplete for a statement that returned none:
+% ext_get_data_rows/3 handles both and drains to ReadyForQuery.
+execute_response(data_row, Stream, Bytes, Result) :-
+    ext_get_data_rows(Stream, ColumnsData, Bytes),
     Result = data(ColumnsData).
 
-try_execute_response(Stream, BytesResponse, Result) :-
-    empty_query_message(BytesResponse),!,
-    Result = [],
-    get_sync_bytes(Stream, BytesEnd),
-    ready_for_query_message(BytesEnd).
+execute_response(command_complete, Stream, Bytes, Result) :-
+    ext_get_data_rows(Stream, ColumnsData, Bytes),
+    Result = data(ColumnsData).
 
-try_execute_response(Stream, BytesResponse, Result) :-
-    error_message(Error, BytesResponse),!,
-    Result = error(Error),
+execute_response(empty_query, Stream, _Bytes, Result) :-
+    get_sync_bytes(Stream, BytesEnd),
+    ready_for_query_message(BytesEnd),
+    Result = [].
+
+execute_response(error, Stream, Bytes, Result) :-
+    error_message(Error, Bytes),
     sync_message(SyncBytes),
     put_bytes(Stream, SyncBytes),
     get_sync_bytes(Stream, BytesEnd),
-    ready_for_query_message(BytesEnd).
+    ready_for_query_message(BytesEnd),
+    Result = error(Error).
 
-% Skip transient NoticeResponse so it doesn't desync at the Execute step.
-try_execute_response(Stream, BytesResponse, Result) :-
-    notice_message(BytesResponse),!,
-    get_sync_bytes(Stream, BytesResponse0),
-    try_execute_response(Stream, BytesResponse0, Result).
+execute_response(Step, Stream, Bytes, _Result) :-
+    unexpected_execute_step(Step),
+    wire_fail(Stream, unexpected_execute_response(Bytes)).
 
-% Catch-all so anything else surfaces as a labelled throw rather than
-% making the whole query/4 chain fail silently and route through
-% pg_query_silently_failed/2 + record_skipped_post/3.
-try_execute_response(Stream, BytesResponse, _Result) :-
-    wire_fail(Stream, unexpected_execute_response(BytesResponse)).
+unexpected_execute_step(parse_complete).
+unexpected_execute_step(bind_complete).
+unexpected_execute_step(row_description).
+unexpected_execute_step(ready_for_query).
+unexpected_execute_step(unexpected(_)).
 
 %% row_step(+Bytes, -Step)
 %
