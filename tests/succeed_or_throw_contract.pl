@@ -91,6 +91,15 @@ reject_attempt(Connection) :-
 reject_result(error(_)).
 reject_result(_) :- throw(reported).
 
+%% A table of this session's own, so the test needs no particular
+%% database: it runs against CI's throwaway Postgres and against a
+%% developer's alike. TEMP, so it leaves nothing behind.
+fixture(Connection) :-
+    postgresql:query(Connection,
+        "CREATE TEMP TABLE contract_fixture (screen_name text);", ok),
+    postgresql:query(Connection,
+        "INSERT INTO contract_fixture VALUES ('did:plc:6sjvlpkzvlxd72k2arsv22yd'), ('b'), ('c'), ('d');", ok).
+
 main :-
     format("the contract query/4 owes its callers~n", []),
     env_connection(C),
@@ -101,11 +110,12 @@ main :-
     deterministic(C, "SELECT $1::text;", ["x"], O2),
     report('exactly one solution, bound parameter', O2),
 
-    deterministic(C, "SELECT count(*)::text FROM publishers_list WHERE screen_name = $1;",
+    fixture(C),
+    deterministic(C, "SELECT count(*)::text FROM contract_fixture WHERE screen_name = $1;",
                   ["did:plc:6sjvlpkzvlxd72k2arsv22yd"], O3),
     report('exactly one solution, the import query', O3),
 
-    deterministic(C, "SELECT screen_name FROM publishers_list LIMIT 3;", [], O4),
+    deterministic(C, "SELECT screen_name FROM contract_fixture LIMIT 3;", [], O4),
     report('exactly one solution, several rows', O4),
 
     survives_caller_failure(C, O5),

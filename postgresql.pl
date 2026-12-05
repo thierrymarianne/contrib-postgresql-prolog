@@ -8,9 +8,8 @@
 
 
 :- use_module(messages).
-% scram.pl pulls in library(crypto), whose eager load makes the Logtalk
-% test suite hang under Scryer 0.9.4 + Logtalk 3.70.0 (the pair this repo
-% pins for that job, since Scryer >= 0.10 dropped the Logtalk adapter).
+% scram.pl pulls in library(crypto), which is costly to load eagerly for
+% the many sessions that never reach a SCRAM handshake.
 % Load scram lazily, but anchor its path at compile time so the resolution
 % does not depend on the consumer's runtime CWD (a regression we hit when
 % this package is vendored as a submodule -- see

@@ -1,5 +1,5 @@
 test: psql-up && psql-down
-	logtalk_tester -p scryer -o verbose
+	for t in tests/*.pl; do echo "--- $t ---"; scryer-prolog "$t" || exit 1; done
 
 test-scram: psql-up
 	DATABASE_HOST=127.0.0.1 \

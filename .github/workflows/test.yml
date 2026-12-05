@@ -58,8 +58,41 @@ jobs:
 
       - name: First-argument indexing regression (Scryer v0.10.0 - must pass)
         # Companion check for the workaround in types.pl:11-13.
-        # The bug demonstrated on v0.9.4 lives in the test-logtalk job.
         run: scryer-prolog tests/indexing_regression.pl
+
+      # Pure tests: no database, no environment.
+      - name: Wire-protocol regressions (no database)
+        run: |
+          for t in tests/async_message_classification.pl \
+                   tests/data_row_outcome_regression.pl \
+                   tests/execute_response_regression.pl \
+                   tests/row_description_regression.pl; do
+            echo "--- $t ---"
+            out=$(scryer-prolog "$t" 2>&1); echo "$out"
+            echo "$out" | grep -q 'FAIL' && { echo "::error::$t failed"; exit 1; }
+          done
+          exit 0
+
+      # These need a server. Without them CI cannot catch the faults they
+      # were written for: a response dispatcher that leaves a choicepoint,
+      # a query that fails where its caller can only catch, and an
+      # asynchronous ParameterStatus desynchronising a session.
+      - name: Driver contract and witnesses (against Postgres)
+        env:
+          DATABASE_HOST: 127.0.0.1
+          DATABASE_PORT: 5433
+          DATABASE_USERNAME: postgres
+          DATABASE_PASSWORD: postgres
+          DATABASE_DB_NAME: postgres
+        run: |
+          for t in tests/succeed_or_throw_contract.pl \
+                   tests/result_pattern_witness.pl \
+                   tests/async_message_witness.pl; do
+            echo "--- $t ---"
+            out=$(scryer-prolog "$t" 2>&1); echo "$out"
+            echo "$out" | grep -q 'FAIL' && { echo "::error::$t failed"; exit 1; }
+          done
+          exit 0
 
       - name: Execute SCRAM-SHA-256 round-trip test
         env:
