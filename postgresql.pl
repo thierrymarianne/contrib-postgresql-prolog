@@ -1,4 +1,4 @@
-:- module(postgresql, [connect/6, query/3, query/4, sql/3]).
+:- module(postgresql, [connect/6, query/3, query/4, sql/3, row_step/2]).
 
 :- use_module(library(lists)).
 :- use_module(library(charsio)).
@@ -159,8 +159,8 @@ try_parse_response(Stream, BytesResponse, Params, Result) :-
     try_parse_response(Stream, BytesResponse0, Params, Result).
 
 % Surface anything else so the upstream caller doesn't silently fail.
-try_parse_response(_Stream, BytesResponse, _, _) :-
-    throw(wire_silent_failure(unexpected_parse_response(BytesResponse))).
+try_parse_response(Stream, BytesResponse, _, _) :-
+    wire_fail(Stream, unexpected_parse_response(BytesResponse)).
 
 try_bind_response(Stream, BytesData, Result) :-
     bind_complete_message(BytesData),!,
@@ -195,8 +195,8 @@ try_bind_response(Stream, BytesResponse, Result) :-
 % Anything else at this step is an unexpected message shape -- surface
 % it rather than fail silently so the upstream caller (pg_query_or_throw)
 % records it via record_pg_query_failure/3 with reason(thrown(...)).
-try_bind_response(_Stream, BytesResponse, _Result) :-
-    throw(wire_silent_failure(unexpected_bind_response(BytesResponse))).
+try_bind_response(Stream, BytesResponse, _Result) :-
+    wire_fail(Stream, unexpected_bind_response(BytesResponse)).
 
 try_execute_response(Stream, BytesResponse, Result) :-
     ext_get_data_rows(Stream, ColumnsData, BytesResponse),
@@ -225,20 +225,77 @@ try_execute_response(Stream, BytesResponse, Result) :-
 % Catch-all so anything else surfaces as a labelled throw rather than
 % making the whole query/4 chain fail silently and route through
 % pg_query_silently_failed/2 + record_skipped_post/3.
-try_execute_response(_Stream, BytesResponse, _Result) :-
-    throw(wire_silent_failure(unexpected_execute_response(BytesResponse))).
+try_execute_response(Stream, BytesResponse, _Result) :-
+    wire_fail(Stream, unexpected_execute_response(BytesResponse)).
 
-ext_get_data_rows(Stream, [], BytesData) :-
-    command_complete_message(BytesData),!,
+%% row_step(+Bytes, -Step)
+%
+% What a message means inside the row-collection loop, decided from its
+% type byte alone, before any I/O. The guards on the last clause make the
+% five mutually exclusive, so the predicate is total and deterministic and
+% no clause can undo another's work. That totality is the point: the caller
+% has already taken these bytes off the socket and cannot put them back, so
+% a loop that merely *fails* on an unforeseen message leaves the connection
+% desynced and blames whichever message the caller happened to still hold.
+row_step([68|_], row).                  % DataRow
+row_step([67|_], done).                 % CommandComplete
+row_step([78|_], skip).                 % NoticeResponse
+row_step([69|_], error).                % ErrorResponse
+row_step([B|_], unexpected(B)) :-
+    B =\= 68,
+    B =\= 67,
+    B =\= 78,
+    B =\= 69.
+
+ext_get_data_rows(Stream, Columns, BytesData) :-
+    row_step(BytesData, Step),
+    ext_get_data_rows_(Step, Stream, Columns, BytesData).
+
+% A NoticeResponse may arrive between rows. Skipping it is the whole fix:
+% the loop used to know only DataRow and CommandComplete, so a notice
+% desynced the wire.
+ext_get_data_rows_(skip, Stream, Columns, _BytesData) :-
+    get_bytes(Stream, BytesData0),
+    ext_get_data_rows(Stream, Columns, BytesData0).
+
+ext_get_data_rows_(row, Stream, Columns, BytesData) :-
+    (   data_row_message(Column, BytesData)
+    ->  Columns = [Column|Columns0],
+        get_bytes(Stream, BytesData0),
+        ext_get_data_rows(Stream, Columns0, BytesData0)
+    ;   wire_fail(Stream, malformed_data_row(BytesData))
+    ).
+
+ext_get_data_rows_(done, Stream, [], BytesData) :-
+    command_complete_message(BytesData),
     sync_message(SyncBytes),
-    put_bytes(Stream, SyncBytes),    
+    put_bytes(Stream, SyncBytes),
     get_bytes(Stream, BytesData0),
     ready_for_query_message(BytesData0).
 
-ext_get_data_rows(Stream, [Column|Columns], BytesData) :-
-    data_row_message(Column, BytesData),!,
-    get_bytes(Stream, BytesData0),
-    ext_get_data_rows(Stream, Columns, BytesData0).
+% A server-side error mid-rows is drained to ReadyForQuery so the
+% connection stays usable, then surfaced labelled.
+ext_get_data_rows_(error, Stream, _Columns, BytesData) :-
+    error_message(Error, BytesData),
+    sync_message(SyncBytes),
+    put_bytes(Stream, SyncBytes),
+    get_bytes(Stream, BytesEnd),
+    ready_for_query_message(BytesEnd),
+    throw(wire_row_error(Error)).
+
+% Name the message that actually offended, not the one the caller held.
+ext_get_data_rows_(unexpected(B), Stream, _Columns, BytesData) :-
+    wire_fail(Stream, unexpected_row_message(B, BytesData)).
+
+%% wire_fail(+Stream, +Reason)
+%
+% Fail closed. A desynced connection is not reusable, and leaving it open
+% is what turned a single protocol fault into thousands of put_byte/2
+% existence_error(stream, _) lines: every later write went to a socket
+% nobody had closed. Closing here means the next use reconnects instead.
+wire_fail(Stream, Reason) :-
+    catch(close(Stream), _, true),
+    throw(wire_silent_failure(Reason)).
 
 
 % https://www.postgresql.org/docs/current/protocol-flow.html#id-1.10.5.7.3
