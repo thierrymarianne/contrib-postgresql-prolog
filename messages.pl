@@ -233,11 +233,42 @@ row_description_message(Columns, Bytes) :-
 split(Bytes, Separator, Bytes0, Bytes1) :-
     append(Bytes0, [Separator|Bytes1], Bytes).
 
+%% split_at_nul(+Bytes, -Name, -Rest)
+%
+% A field name ends at the first NUL, and a name never contains one, so
+% the first NUL is the terminator and there is nothing to choose. split/4
+% is append/3, which offers a split at EVERY zero in the message; paired
+% with a pstring/2 that rejected the right one, that is how a wrong split
+% used to get through.
+split_at_nul([0|Bytes], [], Bytes).
+split_at_nul([B|Bytes0], [B|Name], Rest) :-
+    B =\= 0,
+    split_at_nul(Bytes0, Name, Rest).
+
+% After each field's NUL-terminated name, RowDescription carries 18 bytes
+% of fixed fields: table OID (4), column attnum (2), type OID (4), type
+% size (2), type modifier (4), format code (2) -- spelled out below so the
+% stride is checkable against the protocol page.
+%
+% The name is decoded with chars_utf8bytes/2 directly, because
+% split_at_nul/3 has already removed the terminator. Handing it to
+% pstring/2, which requires a trailing NUL of its own, is what made this
+% predicate fail for every direct reference to a table column: the fixed
+% fields of a computed column are mostly zeros, so a later split happened
+% to satisfy both predicates, while a real column's non-zero table OID
+% left no split that could.
 get_row_fields([], 0, _).
 get_row_fields([Column|Columns], Fields, Bytes) :-
-    split(Bytes, 0, StringBytes, R),
-    pstring(Column, StringBytes),
-    R = [_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_|NewBytes],
+    Fields > 0,
+    split_at_nul(Bytes, NameBytes, R),
+    chars_utf8bytes(Column, NameBytes),
+    R = [_,_,_,_,       % table OID
+         _,_,           % column attribute number
+         _,_,_,_,       % type OID
+         _,_,           % type size
+         _,_,_,_,       % type modifier
+         _,_            % format code
+        |NewBytes],
     Fields0 is Fields - 1,
     get_row_fields(Columns, Fields0, NewBytes).
 

@@ -115,15 +115,44 @@ try_query_response(Stream, BytesResponse, Result) :-
     get_bytes(Stream, BytesResponse0),
     try_query_response(Stream, BytesResponse0, Result).
 
-get_data_rows(Stream, [], BytesData) :-
-    command_complete_message(BytesData),!,
+% Previously absent: anything unforeseen here made query/3 FAIL rather
+% than report, so a malformed RowDescription looked like an empty result
+% to every caller. Fail closed and name the message instead.
+try_query_response(Stream, BytesResponse, _Result) :-
+    wire_fail(Stream, unexpected_query_response(BytesResponse)).
+
+% The simple-query row loop, dispatched through the same total row_step/2
+% as the extended one: a NoticeResponse between rows used to match neither
+% clause, which failed the loop after bytes had left the socket.
+get_data_rows(Stream, Columns, BytesData) :-
+    row_step(BytesData, Step),
+    get_data_rows_(Step, Stream, Columns, BytesData).
+
+get_data_rows_(skip, Stream, Columns, _BytesData) :-
+    get_bytes(Stream, BytesData0),
+    get_data_rows(Stream, Columns, BytesData0).
+
+get_data_rows_(row, Stream, Columns, BytesData) :-
+    (   data_row_message(Column, BytesData)
+    ->  Columns = [Column|Columns0],
+        get_bytes(Stream, BytesData0),
+        get_data_rows(Stream, Columns0, BytesData0)
+    ;   wire_fail(Stream, malformed_data_row(BytesData))
+    ).
+
+get_data_rows_(done, Stream, [], BytesData) :-
+    command_complete_message(BytesData),
     get_bytes(Stream, BytesData0),
     ready_for_query_message(BytesData0).
 
-get_data_rows(Stream, [Column|Columns], BytesData) :-
-    data_row_message(Column, BytesData),!,
-    get_bytes(Stream, BytesData0),
-    get_data_rows(Stream, Columns, BytesData0).
+get_data_rows_(error, Stream, _Columns, BytesData) :-
+    error_message(Error, BytesData),
+    get_bytes(Stream, BytesEnd),
+    ready_for_query_message(BytesEnd),
+    throw(wire_row_error(Error)).
+
+get_data_rows_(unexpected(B), Stream, _Columns, BytesData) :-
+    wire_fail(Stream, unexpected_row_message(B, BytesData)).
 
 % Extended Query. Safer
 query(postgresql(Stream), Query, Params, Result) :-
