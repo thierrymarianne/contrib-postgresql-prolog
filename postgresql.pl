@@ -190,13 +190,42 @@ response_step([B|_], unexpected(B)) :-
 % NoticeResponse never reaches these dispatchers: get_sync_bytes/2 filters
 % it, with ParameterStatus and NotificationResponse, as asynchronous.
 
+%% ready_for_query_checked(+Stream, +Bytes)
+%
+% query/3 and query/4 must succeed or throw, NEVER fail. Their caller's
+% recovery -- close the connection, open a fresh one, retry once -- is
+% driven by exceptions, so a silent failure leaves it nothing to react to
+% and the failure propagates until some unrelated predicate aborts. A
+% response that does not end in ReadyForQuery is therefore reported, with
+% the bytes that arrived instead, rather than merely failing.
+%
+% Dispatch is on response_step/2, so this is deterministic: it leaves no
+% choicepoint that a caller's later failure could back into.
+ready_for_query_checked(Stream, Bytes) :-
+    response_step(Bytes, Step),
+    ready_for_query_step(Step, Stream, Bytes).
+
+ready_for_query_step(ready_for_query, _Stream, _Bytes).
+ready_for_query_step(Step, Stream, Bytes) :-
+    not_ready_for_query_step(Step),
+    wire_fail(Stream, expected_ready_for_query(Bytes)).
+
+not_ready_for_query_step(parse_complete).
+not_ready_for_query_step(bind_complete).
+not_ready_for_query_step(command_complete).
+not_ready_for_query_step(data_row).
+not_ready_for_query_step(error).
+not_ready_for_query_step(empty_query).
+not_ready_for_query_step(row_description).
+not_ready_for_query_step(unexpected(_)).
+
 try_query_response(Stream, BytesResponse, Result) :-
     response_step(BytesResponse, Step),
     query_response(Step, Stream, BytesResponse, Result).
 
 query_response(command_complete, Stream, _Bytes, Result) :-
     get_sync_bytes(Stream, BytesEnd),
-    ready_for_query_message(BytesEnd),
+    ready_for_query_checked(Stream, BytesEnd),
     Result = ok.
 
 query_response(row_description, Stream, Bytes, Result) :-
@@ -207,13 +236,13 @@ query_response(row_description, Stream, Bytes, Result) :-
 
 query_response(empty_query, Stream, _Bytes, Result) :-
     get_sync_bytes(Stream, BytesEnd),
-    ready_for_query_message(BytesEnd),
+    ready_for_query_checked(Stream, BytesEnd),
     Result = [].
 
 query_response(error, Stream, Bytes, Result) :-
     error_message(Error, Bytes),
     get_sync_bytes(Stream, BytesEnd),
-    ready_for_query_message(BytesEnd),
+    ready_for_query_checked(Stream, BytesEnd),
     Result = error(Error).
 
 query_response(Step, Stream, Bytes, _Result) :-
@@ -244,12 +273,12 @@ get_data_rows_(row, Stream, Columns, BytesData) :-
 get_data_rows_(done, Stream, [], BytesData) :-
     command_complete_message(BytesData),
     get_sync_bytes(Stream, BytesData0),
-    ready_for_query_message(BytesData0).
+    ready_for_query_checked(Stream, BytesData0).
 
 get_data_rows_(error, Stream, _Columns, BytesData) :-
     error_message(Error, BytesData),
     get_sync_bytes(Stream, BytesEnd),
-    ready_for_query_message(BytesEnd),
+    ready_for_query_checked(Stream, BytesEnd),
     throw(wire_row_error(Error)).
 
 get_data_rows_(unexpected(B), Stream, _Columns, BytesData) :-
@@ -295,7 +324,7 @@ parse_response(error, Stream, Bytes, _Params, Result) :-
     sync_message(SyncBytes),
     put_bytes(Stream, SyncBytes),
     get_sync_bytes(Stream, BytesEnd),
-    ready_for_query_message(BytesEnd),
+    ready_for_query_checked(Stream, BytesEnd),
     Result = error(Error).
 
 parse_response(Step, Stream, Bytes, _Params, _Result) :-
@@ -331,7 +360,7 @@ bind_response(error, Stream, Bytes, Result) :-
     sync_message(SyncBytes),
     put_bytes(Stream, SyncBytes),
     get_sync_bytes(Stream, BytesEnd),
-    ready_for_query_message(BytesEnd),
+    ready_for_query_checked(Stream, BytesEnd),
     Result = error(Error).
 
 bind_response(Step, Stream, Bytes, _Result) :-
@@ -362,7 +391,7 @@ execute_response(command_complete, Stream, Bytes, Result) :-
 
 execute_response(empty_query, Stream, _Bytes, Result) :-
     get_sync_bytes(Stream, BytesEnd),
-    ready_for_query_message(BytesEnd),
+    ready_for_query_checked(Stream, BytesEnd),
     Result = [].
 
 execute_response(error, Stream, Bytes, Result) :-
@@ -370,7 +399,7 @@ execute_response(error, Stream, Bytes, Result) :-
     sync_message(SyncBytes),
     put_bytes(Stream, SyncBytes),
     get_sync_bytes(Stream, BytesEnd),
-    ready_for_query_message(BytesEnd),
+    ready_for_query_checked(Stream, BytesEnd),
     Result = error(Error).
 
 execute_response(Step, Stream, Bytes, _Result) :-
@@ -422,7 +451,7 @@ ext_get_data_rows_(done, Stream, [], BytesData) :-
     sync_message(SyncBytes),
     put_bytes(Stream, SyncBytes),
     get_sync_bytes(Stream, BytesData0),
-    ready_for_query_message(BytesData0).
+    ready_for_query_checked(Stream, BytesData0).
 
 % A server-side error mid-rows is drained to ReadyForQuery so the
 % connection stays usable, then surfaced labelled.
@@ -431,7 +460,7 @@ ext_get_data_rows_(error, Stream, _Columns, BytesData) :-
     sync_message(SyncBytes),
     put_bytes(Stream, SyncBytes),
     get_sync_bytes(Stream, BytesEnd),
-    ready_for_query_message(BytesEnd),
+    ready_for_query_checked(Stream, BytesEnd),
     throw(wire_row_error(Error)).
 
 % Name the message that actually offended, not the one the caller held.
