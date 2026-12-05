@@ -18,7 +18,7 @@
 % both predicates, and the parse fails -- silently, because
 % try_query_response/3 has no catch-all: query/3 just fails.
 %
-% Both byte vectors below were captured off the wire from caprica against
+% Both byte vectors below were captured off the wire against
 % publishers_list, for `SELECT screen_name::text` and `SELECT screen_name`.
 %
 % Run with:
