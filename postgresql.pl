@@ -31,9 +31,7 @@ capture_scram_module_path :-
 :- initialization(capture_scram_module_path).
 
 connect(User, Password, Host, Port, Database, postgresql(Stream)) :-
-    (   atom(Host)
-    ->  HostAtom = Host
-    ;   atom_chars(HostAtom, Host) ),
+    host_atom(Host, HostAtom),
     socket_client_open(HostAtom:Port, Stream, [type(binary)]),
     startup_message(User, Database, BytesStartup),
     put_bytes(Stream, BytesStartup),
@@ -63,13 +61,23 @@ handle_auth(sasl(Mechanisms), Stream, User, Password) :-
         throw(unsupported_sasl_mechanisms(Mechanisms))
     ).
 
+% A host given as an atom is used as it stands; one given as chars is
+% converted. An atom and a non-empty list are different types, so these
+% clauses are mutually exclusive without a guard between them.
+host_atom(Host, Host) :-
+    atom(Host).
+host_atom([C|Cs], HostAtom) :-
+    atom_chars(HostAtom, [C|Cs]).
+
 flush_bytes(Stream) :-
     get_bytes(Stream, Bytes),
-    (
-        Bytes = [90|_] ->
-        true
-    ;   flush_bytes(Stream)
-    ).
+    flush_bytes_(Bytes, Stream).
+
+% Drain until ReadyForQuery ('Z'), dispatching on the type byte.
+flush_bytes_([90|_], _Stream).
+flush_bytes_([B|_], Stream) :-
+    B =\= 90,
+    flush_bytes(Stream).
 
 query(postgresql(Stream), Query, Result) :-
     query_message(Query, BytesQuery),
@@ -133,12 +141,8 @@ get_data_rows_(skip, Stream, Columns, _BytesData) :-
     get_data_rows(Stream, Columns, BytesData0).
 
 get_data_rows_(row, Stream, Columns, BytesData) :-
-    (   data_row_message(Column, BytesData)
-    ->  Columns = [Column|Columns0],
-        get_bytes(Stream, BytesData0),
-        get_data_rows(Stream, Columns0, BytesData0)
-    ;   wire_fail(Stream, malformed_data_row(BytesData))
-    ).
+    data_row_outcome(BytesData, Outcome),
+    row_outcome(Outcome, Stream, Columns, BytesData).
 
 get_data_rows_(done, Stream, [], BytesData) :-
     command_complete_message(BytesData),
@@ -153,6 +157,15 @@ get_data_rows_(error, Stream, _Columns, BytesData) :-
 
 get_data_rows_(unexpected(B), Stream, _Columns, BytesData) :-
     wire_fail(Stream, unexpected_row_message(B, BytesData)).
+
+% data_row_outcome/2 is total over a DataRow, so its two outcomes are
+% ordinary clauses here: no if-then-else, and no failure that could
+% backtrack into a sibling of the caller once bytes have left the socket.
+row_outcome(columns(Column), Stream, [Column|Columns], _BytesData) :-
+    get_bytes(Stream, BytesData0),
+    get_data_rows(Stream, Columns, BytesData0).
+row_outcome(malformed, Stream, _Columns, BytesData) :-
+    wire_fail(Stream, malformed_data_row(BytesData)).
 
 % Extended Query. Safer
 query(postgresql(Stream), Query, Params, Result) :-
@@ -288,12 +301,8 @@ ext_get_data_rows_(skip, Stream, Columns, _BytesData) :-
     ext_get_data_rows(Stream, Columns, BytesData0).
 
 ext_get_data_rows_(row, Stream, Columns, BytesData) :-
-    (   data_row_message(Column, BytesData)
-    ->  Columns = [Column|Columns0],
-        get_bytes(Stream, BytesData0),
-        ext_get_data_rows(Stream, Columns0, BytesData0)
-    ;   wire_fail(Stream, malformed_data_row(BytesData))
-    ).
+    data_row_outcome(BytesData, Outcome),
+    ext_row_outcome(Outcome, Stream, Columns, BytesData).
 
 ext_get_data_rows_(done, Stream, [], BytesData) :-
     command_complete_message(BytesData),
@@ -315,6 +324,15 @@ ext_get_data_rows_(error, Stream, _Columns, BytesData) :-
 % Name the message that actually offended, not the one the caller held.
 ext_get_data_rows_(unexpected(B), Stream, _Columns, BytesData) :-
     wire_fail(Stream, unexpected_row_message(B, BytesData)).
+
+% data_row_outcome/2 is total over a DataRow, so its two outcomes are
+% ordinary clauses here: no if-then-else, and no failure that could
+% backtrack into a sibling of the caller once bytes have left the socket.
+ext_row_outcome(columns(Column), Stream, [Column|Columns], _BytesData) :-
+    get_bytes(Stream, BytesData0),
+    ext_get_data_rows(Stream, Columns, BytesData0).
+ext_row_outcome(malformed, Stream, _Columns, BytesData) :-
+    wire_fail(Stream, malformed_data_row(BytesData)).
 
 %% wire_fail(+Stream, +Reason)
 %

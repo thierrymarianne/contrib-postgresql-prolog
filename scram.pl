@@ -117,9 +117,7 @@ do_scram_sha_256_after_offer(Stream, User, Password) :-
     parse_server_first(ServerFirst, ServerNonce, SaltBytes, Iterations),
 
     % Sanity: server must echo our client nonce as a prefix.
-    (   append(ClientNonce, _, ServerNonce)
-    ->  true
-    ;   throw(scram_invalid_server_nonce) ),
+    client_nonce_echoed(ClientNonce, ServerNonce),
 
     % --- compute keys ---
     chars_utf8bytes(Password, PasswordBytes),
@@ -230,9 +228,7 @@ sha256_bytes(InputBytes, OutputBytes) :-
 % to octet-chars before being fed to `crypto_data_hash/3` with
 % `encoding(octet)`.
 hmac_sha256(KeyBytes, DataChars, MacBytes) :-
-    (   data_is_bytes(DataChars)
-    ->  bytes_to_chars(DataChars, OctetChars)
-    ;   OctetChars = DataChars ),
+    octet_chars(DataChars, OctetChars),
     crypto_data_hash(OctetChars, Hex, [algorithm(sha256), hmac(KeyBytes), encoding(octet)]),
     hex_bytes(Hex, MacBytes).
 
@@ -293,10 +289,48 @@ parse_server_first(Chars, Nonce, SaltBytes, Iterations) :-
 % reported an `e=<error>` instead.
 parse_server_final(Chars, ServerSigB64) :-
     split_on(Chars, ',', Parts),
-    (   member(EPart, Parts), append("e=", Err, EPart)
-    ->  throw(scram_server_error(Err))
-    ;   true ),
+    server_error_parts(Parts, Errors),
+    no_server_error(Errors),
     member(VPart, Parts), append("v=", ServerSigB64, VPart), !.
+
+% Collect any e=<error> parts first, then dispatch on whether there were
+% any: two clauses over the list, rather than an if-then-else on a
+% member/2 probe.
+server_error_parts(Parts, Errors) :-
+    findall(Err, (member(Part, Parts), append("e=", Err, Part)), Errors).
+
+no_server_error([]).
+no_server_error([Err|_]) :-
+    throw(scram_server_error(Err)).
+
+% The server must echo our client nonce as a prefix of its own. prefix_flag/3
+% computes that as a value, so the check is two clauses on the value instead
+% of an if-then-else around append/3.
+client_nonce_echoed(ClientNonce, ServerNonce) :-
+    prefix_flag(ClientNonce, ServerNonce, Flag),
+    nonce_flag_checked(Flag).
+
+prefix_flag([], _Ys, true).
+prefix_flag([_|_], [], false).
+prefix_flag([X|Xs], [Y|Ys], Flag) :-
+    X == Y,
+    prefix_flag(Xs, Ys, Flag).
+prefix_flag([X|_Xs], [Y|_Ys], false) :-
+    X \== Y.
+
+nonce_flag_checked(true).
+nonce_flag_checked(false) :-
+    throw(scram_invalid_server_nonce).
+
+% Data already given as bytes is converted to octet-chars; data given as
+% chars is passed through. data_is_bytes/1 requires an integer head and
+% atom/1 an atom, so the clauses are exclusive without a guard between them.
+octet_chars([], []).
+octet_chars([B|Bs], OctetChars) :-
+    data_is_bytes([B|Bs]),
+    bytes_to_chars([B|Bs], OctetChars).
+octet_chars([C|Cs], [C|Cs]) :-
+    atom(C).
 
 %% split_on(+Chars, +SepChar, -Parts)
 %

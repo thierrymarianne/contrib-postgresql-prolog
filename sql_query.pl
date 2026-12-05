@@ -43,7 +43,7 @@ sql_query_from([from(Table)|Rest], Vars) -->
     format_("~w", [Table]),
     " ",
     sql_query_join(Rest, Vars),
-    { var(Vars) -> Vars = []; true }.
+    { vars_defaulted(Vars) }.
 
 sql_query_join([join(Table)|Rest], Vars) -->
     sql_query_join([inner_join(Table)|Rest], Vars).
@@ -378,3 +378,11 @@ sql_query_delete([delete(Table)|Rest], Vars) -->
 sql_query_delete_where([where(Cond)], Vars) -->
     "WHERE ",
     sql_cond(Cond, [], Vars).
+
+% An unbound Vars list defaults to empty. var/1 and nonvar/1 are
+% complementary, so these two clauses need no if-then-else between them.
+vars_defaulted(Vars) :-
+    var(Vars),
+    Vars = [].
+vars_defaulted(Vars) :-
+    nonvar(Vars).

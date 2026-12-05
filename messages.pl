@@ -12,6 +12,7 @@
     command_complete_message/1,
     empty_query_message/1,
     row_description_message/2,
+    data_row_outcome/2,
     data_row_message/2,
     ready_for_query_message/1,
     parse_message/3,
@@ -204,12 +205,15 @@ flush_message([72|B]) :-
     int32(4, B).
 
 % ErrorResponse
-error_message(Error, Bytes) :-
-    Bytes = [69,_,_,_,_,B0|Bytes0], % Byte E
-    (B0 = 0 ->
-        Error = "No error message"
-    ;   pstring(Error, Bytes0)
-    ).
+error_message(Error, [69,_,_,_,_,B0|Bytes0]) :- % Byte E
+    error_text(B0, Bytes0, Error).
+
+% An ErrorResponse whose first field byte is 0 carries no message. Two
+% clauses on that byte, rather than an if-then-else on it.
+error_text(0, _Bytes, "No error message").
+error_text(B0, Bytes, Error) :-
+    B0 =\= 0,
+    pstring(Error, Bytes).
 
 % NoticeResponse
 notice_message(Bytes) :-
@@ -271,6 +275,69 @@ get_row_fields([Column|Columns], Fields, Bytes) :-
         |NewBytes],
     Fields0 is Fields - 1,
     get_row_fields(Columns, Fields0, NewBytes).
+
+%% data_row_outcome(+Bytes, -Outcome)
+%
+% columns(Columns) for a well-formed DataRow, malformed for anything else.
+% TOTAL over a DataRow: every truncated or inconsistent message matches a
+% clause, so a caller dispatches on the outcome with ordinary clause
+% selection instead of guarding a parse that might fail.
+%
+% That totality is what keeps the row loops free of if-then-else. A bare
+% failure inside such a loop would fail the loop, and its caller would
+% backtrack into sibling clauses after bytes had already left the socket --
+% the desync this library was fixed for.
+%
+% A field whose bytes are length-consistent but not valid UTF-8 means the
+% stream itself is corrupt rather than the message malformed, so
+% chars_utf8bytes/2 is left to throw and the caller's catch-all names it.
+data_row_outcome([68,_,_,_,_,B1,B0|Bytes], Outcome) :-
+    int16(Fields, [B1,B0]),
+    row_fields_outcome(Bytes, Fields, Outcome).
+data_row_outcome([68], malformed).
+data_row_outcome([68,_], malformed).
+data_row_outcome([68,_,_], malformed).
+data_row_outcome([68,_,_,_], malformed).
+data_row_outcome([68,_,_,_,_], malformed).
+data_row_outcome([68,_,_,_,_,_], malformed).
+
+row_fields_outcome(_Bytes, 0, columns([])).
+row_fields_outcome(Bytes, Fields, Outcome) :-
+    Fields > 0,
+    field_outcome(Bytes, Fields, Outcome).
+
+% Fewer than the four bytes a length prefix needs.
+field_outcome([], Fields, malformed) :- Fields > 0.
+field_outcome([_], Fields, malformed) :- Fields > 0.
+field_outcome([_,_], Fields, malformed) :- Fields > 0.
+field_outcome([_,_,_], Fields, malformed) :- Fields > 0.
+field_outcome([B3,B2,B1,B0|Bytes], Fields, Outcome) :-
+    int32(Length, [B3,B2,B1,B0]),
+    field_value_outcome(Length, Bytes, Fields, Outcome).
+
+% Length -1 marks a NULL column.
+field_value_outcome(4294967295, Bytes, Fields, Outcome) :-
+    Fields0 is Fields - 1,
+    row_fields_outcome(Bytes, Fields0, Outcome0),
+    outcome_cons(null, Outcome0, Outcome).
+field_value_outcome(Length, Bytes, Fields, Outcome) :-
+    Length =\= 4294967295,
+    length(Bytes, Available),
+    field_bytes_outcome(Length, Available, Bytes, Fields, Outcome).
+
+field_bytes_outcome(Length, Available, _Bytes, _Fields, malformed) :-
+    Length > Available.
+field_bytes_outcome(Length, Available, Bytes, Fields, Outcome) :-
+    Length =< Available,
+    length(ValueBytes, Length),
+    append(ValueBytes, Rest, Bytes),
+    chars_utf8bytes(Column, ValueBytes),
+    Fields0 is Fields - 1,
+    row_fields_outcome(Rest, Fields0, Outcome0),
+    outcome_cons(Column, Outcome0, Outcome).
+
+outcome_cons(Column, columns(Columns), columns([Column|Columns])).
+outcome_cons(_Column, malformed, malformed).
 
 % DataRow
 data_row_message(Columns, Bytes) :-
