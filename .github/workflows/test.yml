@@ -69,7 +69,8 @@ jobs:
                    tests/row_description_regression.pl; do
             echo "--- $t ---"
             out=$(scryer-prolog "$t" 2>&1); echo "$out"
-            echo "$out" | grep -q 'FAIL' && { echo "::error::$t failed"; exit 1; }
+            echo "$out" | grep -qE '^[[:space:]]*FAIL' && { echo "::error::$t failed"; exit 1; }
+            echo "$out" | grep -qE '^[[:space:]]*ok' || { echo "::error::$t produced no result"; exit 1; }
           done
           exit 0
 
@@ -90,7 +91,8 @@ jobs:
                    tests/async_message_witness.pl; do
             echo "--- $t ---"
             out=$(scryer-prolog "$t" 2>&1); echo "$out"
-            echo "$out" | grep -q 'FAIL' && { echo "::error::$t failed"; exit 1; }
+            echo "$out" | grep -qE '^[[:space:]]*FAIL' && { echo "::error::$t failed"; exit 1; }
+            echo "$out" | grep -qE '^[[:space:]]*ok' || { echo "::error::$t produced no result"; exit 1; }
           done
           exit 0
 
