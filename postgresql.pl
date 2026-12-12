@@ -1,4 +1,4 @@
-:- module(postgresql, [connect/6, query/3, query/4, sql/3, row_step/2, message_sync_step/2]).
+:- module(postgresql, [connect/6, query/3, query/4, sql/3, row_step/2, message_sync_step/2, get_bytes/2]).
 
 :- use_module(library(lists)).
 :- use_module(library(charsio)).
@@ -494,27 +494,64 @@ wire_fail(Stream, Reason) :-
 % caller. Without this, get_byte/2's end_of_file atom flows into
 % the int32 decoder, fails, and unwinds all the way to
 % pg_query_or_throw's silent branch.
+% get_byte/2 reports end of input as -1 on a binary stream, and
+% socket_client_open/3 above opens this connection with type(binary) --
+% the only kind of stream this library ever reads. The atom end_of_file
+% is what a text stream yields, and is kept here so the test is total
+% whichever a caller hands in.
+end_of_input_t(Byte, Truth) :-
+    memberd_t(Byte, [-1, end_of_file], Truth).
+
 get_bytes(Stream, Bytes) :-
     get_byte(Stream, BType),
-    continue_get_bytes(BType, Stream, Bytes).
+    if_(end_of_input_t(BType),
+        throw(wire_silent_failure(stream_eof)),
+        read_message(BType, Stream, Bytes)).
 
-continue_get_bytes(end_of_file, _Stream, _Bytes) :-
-    throw(wire_silent_failure(stream_eof)).
-continue_get_bytes(BType, Stream, Bytes) :-
-    dif(BType, end_of_file),
+read_message(BType, Stream, Bytes) :-
     get_byte(Stream, B3),
     get_byte(Stream, B2),
     get_byte(Stream, B1),
     get_byte(Stream, B0),
-    int32(Length, [B3, B2, B1, B0]),
-    RemainingBytes is Length - 4,
+    header_int32(Length, [B3, B2, B1, B0]),
+    payload_length(Length, RemainingBytes),
     get_bytes(Stream, RemainingBytes, Bytes0),
     append([BType, B3, B2, B1, B0], Bytes0, Bytes).
 
+% int32/2 decodes four bytes; a -1 among them is not a byte, and
+% letting it reach the decoder turns a closed connection into a
+% failure with nothing to catch.
+header_int32(Length, Bytes) :-
+    if_(any_end_of_input_t(Bytes),
+        throw(wire_silent_failure(stream_eof)),
+        int32(Length, Bytes)).
+
+any_end_of_input_t([], false).
+any_end_of_input_t([Byte|Bytes], Truth) :-
+    if_(end_of_input_t(Byte),
+        Truth = true,
+        any_end_of_input_t(Bytes, Truth)).
+
+% A declared length shorter than the four length bytes themselves
+% cannot be honoured: Length - 4 would ask the payload loop for a
+% negative count, which neither of its clauses accepts, and the read
+% would fail rather than report the malformed header.
+payload_length(Length, RemainingBytes) :-
+    Length >= 4,
+    RemainingBytes is Length - 4.
+payload_length(Length, _RemainingBytes) :-
+    Length < 4,
+    throw(wire_silent_failure(declared_length_below_header(Length))).
+
 get_bytes(_, 0, []).
-get_bytes(Stream, RemainingBytes, [B|Bytes]) :-
+get_bytes(Stream, RemainingBytes, Bytes) :-
     RemainingBytes > 0,
-    get_byte(Stream, B),
+    get_byte(Stream, Byte),
+    if_(end_of_input_t(Byte),
+        throw(wire_silent_failure(stream_eof_in_payload(RemainingBytes))),
+        continue_payload(Byte, Stream, RemainingBytes, Bytes)).
+
+continue_payload(Byte, Stream, RemainingBytes, [Byte|Bytes]) :-
     RemainingBytes1 is RemainingBytes - 1,
     get_bytes(Stream, RemainingBytes1, Bytes).
 

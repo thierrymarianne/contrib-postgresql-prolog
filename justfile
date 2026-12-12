@@ -26,6 +26,11 @@ test-scram-cwd-independence: psql-up
 	DATABASE_DB_NAME=postgres \
 	scryer-prolog "$REPO/tests/scram_handshake_cwd_independence_test.pl" -g 'run_test'
 
+# Hermetic: needs no server. Every case is built byte by byte, which is
+# the only way to exercise a connection that closes mid-message.
+test-message-framing:
+	scryer-prolog ./tests/message_framing_contract.pl
+
 psql-up:
 	docker-compose up -d postgres postgres-scram
 
