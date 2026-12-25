@@ -29,6 +29,10 @@ implemented locally on top of `hmac_sha256/3`.
 :- use_module(library(format)).
 :- use_module(library(dcgs)).
 :- use_module(library(reif)).
+:- use_module(library(dif)).
+:- use_module(library(os)).
+:- use_module(library(files)).
+:- use_module(library(iso_ext)).
 
 :- use_module(messages, [
     auth_method/2,
@@ -121,7 +125,7 @@ do_scram_sha_256_after_offer(Stream, User, Password) :-
 
     % --- compute keys ---
     chars_utf8bytes(Password, PasswordBytes),
-    pbkdf2_hmac_sha256(PasswordBytes, SaltBytes, Iterations, 32, SaltedPassword),
+    salted_password(PasswordBytes, SaltBytes, Iterations, SaltedPassword),
 
     hmac_sha256(SaltedPassword, "Client Key", ClientKey),
     sha256_bytes(ClientKey, StoredKey),
@@ -257,6 +261,200 @@ pbkdf2_iterate(Password, Prev, Acc, MaxIter, I, DK) :-
     bytes_xor(Acc, Next, Acc1),
     I1 is I + 1,
     pbkdf2_iterate(Password, Next, Acc1, MaxIter, I1, DK).
+
+% ---------------------------------------------------- SaltedPassword cache
+%
+% RFC 5802 §5.1: "the client can store the SaltedPassword ... for later
+% reauthentication to the same service, as it is likely that the server is
+% going to advertise the same salt value upon reauthentication." PostgreSQL
+% keeps one verifier per role, so its salt and iteration count are the same
+% at every connection; the 4,096 PBKDF2 rounds computed in Prolog are what a
+% connection costs (1.2 s of CPU on an Apple M-series host, measured), and
+% they need not be paid twice.
+%
+% The cache is OFF unless PGPROLOG_SCRAM_CACHE names a file. Each entry is
+% keyed by the salt (hex), the iteration count and the SHA-256 of the
+% password (hex): the password itself is never written. The value is
+% password-equivalent for that server, so the file is created mode 600 under
+% umask 077 (a directory it creates is 700). An entry whose key does not
+% match is ignored; a missing, unreadable or corrupt file is read as empty;
+% a failed write is ignored. The connection never fails because of the cache.
+
+%% salted_password(+PasswordBytes, +SaltBytes, +Iterations, -SaltedPassword)
+%
+% Hi(password, salt, i) of RFC 5802 §2.2: from the cache file named by
+% PGPROLOG_SCRAM_CACHE when it holds this (salt, i, password fingerprint),
+% else computed by PBKDF2 and then recorded there.
+salted_password(PasswordBytes, SaltBytes, Iterations, SaltedPassword) :-
+    findall(File, getenv("PGPROLOG_SCRAM_CACHE", File), Files),
+    salted_password_(Files, PasswordBytes, SaltBytes, Iterations, SaltedPassword).
+
+%% salted_password_(+Files, +PasswordBytes, +SaltBytes, +Iterations, -SaltedPassword)
+%
+% Dispatch on the cache setting: unset or empty computes; a file name looks
+% the key up first.
+salted_password_([], PasswordBytes, SaltBytes, Iterations, SaltedPassword) :-
+    pbkdf2_hmac_sha256(PasswordBytes, SaltBytes, Iterations, 32, SaltedPassword).
+salted_password_([[]], PasswordBytes, SaltBytes, Iterations, SaltedPassword) :-
+    pbkdf2_hmac_sha256(PasswordBytes, SaltBytes, Iterations, 32, SaltedPassword).
+salted_password_([[C|Cs]], PasswordBytes, SaltBytes, Iterations, SaltedPassword) :-
+    cache_key(PasswordBytes, SaltBytes, Iterations, Key),
+    cache_entries([C|Cs], Entries),
+    cache_hits(Entries, Key, Hits),
+    hit_or_computed(Hits, Key, [C|Cs], Entries, PasswordBytes, SaltBytes, Iterations, SaltedPassword).
+
+%% cache_key(+PasswordBytes, +SaltBytes, +Iterations, -Key)
+%
+% key(SaltHex, Iterations, FingerprintHex): the fingerprint is the SHA-256 of
+% the password bytes, so the key says which password without holding it.
+cache_key(PasswordBytes, SaltBytes, Iterations, key(SaltHex, Iterations, Fingerprint)) :-
+    hex_bytes(SaltHex, SaltBytes),
+    bytes_to_chars(PasswordBytes, PasswordChars),
+    crypto_data_hash(PasswordChars, Fingerprint, [algorithm(sha256), encoding(octet)]).
+
+%% cache_hits(+Entries, +Key, -Hits)
+%
+% The hex SaltedPassword of every entry recorded under Key.
+cache_hits(Entries, key(Salt, Iterations, Fingerprint), Hits) :-
+    findall(Hex, member(scram_salted_password(Salt, Iterations, Fingerprint, Hex), Entries), Hits).
+
+%% hit_or_computed(+Hits, +Key, +File, +Entries, +PasswordBytes, +SaltBytes, +Iterations, -SaltedPassword)
+%
+% A hit is decoded and used; no hit computes PBKDF2 and records the result.
+hit_or_computed([Hex|_], _, _, _, _, _, _, SaltedPassword) :-
+    hex_bytes(Hex, SaltedPassword).
+hit_or_computed([], Key, File, Entries, PasswordBytes, SaltBytes, Iterations, SaltedPassword) :-
+    pbkdf2_hmac_sha256(PasswordBytes, SaltBytes, Iterations, 32, SaltedPassword),
+    findall(done, catch(cache_record(File, Key, SaltedPassword, Entries), _, false), _).
+
+%% cache_entries(+File, -Entries)
+%
+% The well-formed entries of File; [] when it is missing, unreadable or does
+% not parse. Never throws, never fails.
+cache_entries(File, Entries) :-
+    findall(Es, catch(cache_file_terms(File, Es), _, false), Found),
+    first_or_empty(Found, Terms),
+    findall(E, ( member(E, Terms), cache_entry_valid(E) ), Entries).
+
+%% first_or_empty(+Lists, -List)
+%
+% The first of Lists, or [] when there is none.
+first_or_empty([], []).
+first_or_empty([L|_], L).
+
+%% cache_file_terms(+File, -Terms)
+%
+% Every term of File, read until its end.
+cache_file_terms(File, Terms) :-
+    atom_chars(Atom, File),
+    setup_call_cleanup(open(Atom, read, Stream), read_terms(Stream, Terms), close(Stream)).
+
+%% read_terms(+Stream, -Terms)
+%
+% The terms of Stream up to end_of_file.
+read_terms(Stream, Terms) :-
+    read_term(Stream, Term, []),
+    read_terms_(Term, Stream, Terms).
+
+%% read_terms_(+Term, +Stream, -Terms)
+%
+% end_of_file ends the list; any other term is kept and reading goes on.
+read_terms_(end_of_file, _, []) :- !.
+read_terms_(Term, Stream, [Term|Terms]) :-
+    read_terms(Stream, Terms).
+
+%% cache_entry_valid(+Term)
+%
+% scram_salted_password(SaltHex, Iterations, FingerprintHex, SaltedPasswordHex)
+% with lower-case hex fields, a positive integer count, and 32-byte digests.
+cache_entry_valid(scram_salted_password(Salt, Iterations, Fingerprint, Hex)) :-
+    hex_chars(Salt),
+    integer(Iterations),
+    Iterations > 0,
+    length(Fingerprint, 64),
+    hex_chars(Fingerprint),
+    length(Hex, 64),
+    hex_chars(Hex).
+
+%% hex_chars(+Chars)
+%
+% Chars is a proper list of lower-case hexadecimal digits.
+hex_chars(Chars) :-
+    is_list_(Chars),
+    maplist(hex_char, Chars).
+
+%% is_list_(+Term)
+%
+% Term is a proper list (a partial list or another term fails).
+is_list_(Term) :-
+    catch(length(Term, _), _, false),
+    ground(Term).
+
+%% hex_char(+Char)
+%
+% Char is one of 0-9 a-f.
+hex_char(C) :-
+    atom(C),
+    memberd_t(C, "0123456789abcdef", true).
+
+%% cache_record(+File, +Key, +SaltedPassword, +Entries)
+%
+% Write the new entry first, then up to 15 others whose key differs. Its
+% caller runs it under catch/3 and ignores a failure: the connection does not
+% depend on the cache being written.
+cache_record(File, key(Salt, Iterations, Fingerprint), SaltedPassword, Entries) :-
+    hex_bytes(Hex, SaltedPassword),
+    findall(E, ( member(E, Entries), entry_other_key(E, Salt, Iterations, Fingerprint) ), Others),
+    first_n(15, Others, Kept),
+    cache_write(File, [scram_salted_password(Salt, Iterations, Fingerprint, Hex)|Kept]).
+
+%% entry_other_key(+Entry, +Salt, +Iterations, +Fingerprint)
+%
+% Entry is recorded under another key than (Salt, Iterations, Fingerprint).
+entry_other_key(scram_salted_password(S, I, F, _), Salt, Iterations, Fingerprint) :-
+    dif(k(S, I, F), k(Salt, Iterations, Fingerprint)).
+
+%% first_n(+N, +List, -Prefix)
+%
+% The first N elements of List, or all of them when it is shorter.
+first_n(_, [], []).
+first_n(N, [_|_], []) :- N =< 0.
+first_n(N, [X|Xs], [X|Ys]) :- N > 0, N1 is N - 1, first_n(N1, Xs, Ys).
+
+%% cache_write(+File, +Entries)
+%
+% Replace File by Entries atomically: a temporary file beside it is created
+% empty and mode 600 under umask 077 (its directory, when created, 700),
+% filled, then renamed over File. The temporary is removed if anything fails.
+cache_write(File, Entries) :-
+    pid(Pid),
+    number_chars(Pid, PidChars),
+    append(File, ".tmp.", Prefix),
+    append(Prefix, PidChars, Tmp),
+    setenv("PGPROLOG_SCRAM_CACHE_TMP", Tmp),
+    shell("umask 077 && mkdir -p \"$(dirname \"$PGPROLOG_SCRAM_CACHE_TMP\")\" && rm -f \"$PGPROLOG_SCRAM_CACHE_TMP\" && : > \"$PGPROLOG_SCRAM_CACHE_TMP\" && chmod 600 \"$PGPROLOG_SCRAM_CACHE_TMP\"", Status),
+    unsetenv("PGPROLOG_SCRAM_CACHE_TMP"),
+    findall(done, catch(cache_fill(Status, Tmp, File, Entries), _, false), Done),
+    findall(done, catch(delete_file(Tmp), _, false), _),
+    Done = [done|_].
+
+%% cache_fill(+Status, +Tmp, +File, +Entries)
+%
+% With the temporary created (Status 0), write Entries into it and rename it
+% over File.
+cache_fill(0, Tmp, File, Entries) :-
+    atom_chars(Atom, Tmp),
+    setup_call_cleanup(open(Atom, write, Stream), cache_put(Stream, Entries), close(Stream)),
+    rename_file(Tmp, File).
+
+%% cache_put(+Stream, +Entries)
+%
+% One entry term per line, its hex fields as double-quoted strings (hex needs
+% no escaping).
+cache_put(_, []).
+cache_put(Stream, [scram_salted_password(Salt, Iterations, Fingerprint, Hex)|Es]) :-
+    format(Stream, "scram_salted_password(\"~s\",~d,\"~s\",\"~s\").~n", [Salt, Iterations, Fingerprint, Hex]),
+    cache_put(Stream, Es).
 
 %% int32_be_bytes(+N, -Bytes)
 %
