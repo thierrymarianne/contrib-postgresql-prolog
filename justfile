@@ -31,6 +31,10 @@ test-scram-cwd-independence: psql-up
 test-message-framing:
 	scryer-prolog ./tests/message_framing_contract.pl
 
+# Hermetic: the SCRAM SaltedPassword cache, no server.
+test-scram-cache:
+	scryer-prolog ./tests/scram_salted_password_cache.pl
+
 psql-up:
 	docker-compose up -d postgres postgres-scram
 

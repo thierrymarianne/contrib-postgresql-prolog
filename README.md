@@ -27,6 +27,8 @@ Connects to a PostgreSQL server. Authentication method is selected by the server
 
 No server-side reconfiguration is needed for default-installed PostgreSQL 10+ instances.
 
+Each SCRAM connection derives `SaltedPassword` with 4,096 rounds of PBKDF2 in Prolog. Set `PGPROLOG_SCRAM_CACHE` to a file path to keep it between connections (RFC 5802 §5.1): entries are keyed by salt, round count and a SHA-256 of the password (never the password itself), and the file is mode 600. Unset or empty, nothing is cached.
+
 ```
 sql(+Connection, +QueryDSL, -Result)
 ```
